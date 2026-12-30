@@ -42,6 +42,7 @@ class FakeCaster:
         self.player_state = "PLAYING"
         self.volume = 0.5
         self.muted = False
+        self.connected = True
         self._pos = 0.0
 
     def load(self, url, content_type, **kw):
@@ -141,6 +142,13 @@ def test_direct():
         status, snap = post(f"{base}/api/cmd", {"cmd": "seek", "value": 4.0})
         check("seek directo no recarga el media", len(caster.loads) == 1
               and abs(caster._pos - 4.0) < 0.01, f"{len(caster.loads)} loads")
+
+        session.set_delay(1.0)
+        check("si estaba andando, sigue andando", not caster.loads[-1]["paused"])
+        session.pause()
+        session.set_delay(2.0)
+        check("ajustar el delay en pausa no lo arranca", caster.loads[-1]["paused"])
+        session.play()
     finally:
         http.shutdown_all(); http.shutdown()
 

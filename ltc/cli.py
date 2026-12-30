@@ -17,21 +17,25 @@ from pathlib import Path
 
 from . import __version__
 from . import config
+from .awake import KeepAwake
 from .cache import ConversionCache
 from .caster import (
     CastError, Caster, looks_like_host, discover, local_ip_towards,
 )
 from .library import Library, ProgressStore
 from .libraryserver import serve_library
-from .logutil import setup_logging
+from .logutil import get_logger, setup_logging
 from .player import PlayOptions, Player
 from .posters import Posters
 from .probe import ProbeError, probe
+from .screen import ScreenCaster
 from .server import serve
 from .session import Session
 from .subtitles import collect_tracks
 from .term import _TTY, bold, cyan, dim, green, red, yellow
 from .transcode import PrepareError, detect_hw_encoder, encode_whole
+
+log = get_logger("cli")
 
 # --- salida con color -----------------------------------------------------------
 
@@ -161,10 +165,15 @@ def build_parser(cfg: config.Config | None = None) -> argparse.ArgumentParser:
     p.add_argument("--no-autoplay", dest="autoplay", action="store_false",
                    help="Library mode: don't start the next episode on its own")
     p.add_argument("--autoplay", dest="autoplay", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-tv", dest="tv", action="store_false",
+                   help="Library mode: don't open the library on the TV; videos "
+                        "still play there")
+    p.add_argument("--tv", dest="tv", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-posters", dest="posters", action="store_false",
                    help="Library mode: don't look up posters and links on IMDb")
     p.add_argument("--posters", dest="posters", action="store_true", help=argparse.SUPPRESS)
-    p.set_defaults(hwaccel=cfg.hwaccel, autoplay=cfg.autoplay_next, posters=cfg.library_posters)
+    p.set_defaults(hwaccel=cfg.hwaccel, autoplay=cfg.autoplay_next, posters=cfg.library_posters,
+                   tv=cfg.tv_screen)
     p.add_argument("--no-browser", action="store_true",
                    help="Don't open the web panel automatically")
     p.add_argument("--list-devices", action="store_true",
@@ -376,7 +385,7 @@ def handle_key(session: Session, key: str | None, notify) -> None:
         notify("sync reset to zero")
 
 
-def control_loop(session: Session) -> None:
+def control_loop(session: Session, awake: KeepAwake) -> None:
     """Bucle principal: dibuja el estado y atiende el teclado."""
     message, message_until = "", 0.0
     saw_playback = False
@@ -414,6 +423,7 @@ def control_loop(session: Session) -> None:
                 return
 
             state = session.caster.player_state
+            awake.update(state in ("PLAYING", "BUFFERING"))
             if state in ("PLAYING", "BUFFERING", "PAUSED"):
                 saw_playback = True
             elif saw_playback and state == "IDLE":
@@ -520,6 +530,7 @@ def run(args: argparse.Namespace) -> int:
     # KeyboardInterrupt por el manejador default, incluso en modo cbreak.)
     signal.signal(signal.SIGTERM, lambda *_: session.quit_requested.set())
 
+    awake = KeepAwake(config.get().keep_awake)
     try:
         session.start(args.start)
         if not caster.wait_for_session(timeout=25):
@@ -530,10 +541,11 @@ def run(args: argparse.Namespace) -> int:
                 target=lambda: webbrowser.open(session.base_url), daemon=True
             ).start()
 
-        control_loop(session)
+        control_loop(session, awake)
     except KeyboardInterrupt:
         pass
     finally:
+        awake.close()
         print("\n" + dim("  Closing…"))
         try:
             session.stop()
@@ -570,7 +582,8 @@ def run_library(args: argparse.Namespace) -> int:
     device = choose_device(args.device, args.timeout)
     progress(f"Connecting to {device.name}…")
     try:
-        caster = Caster(device)
+        # Un parlante no tiene dónde mostrar la biblioteca.
+        caster = ScreenCaster(device) if args.tv and device.cast_type == "cast" else Caster(device)
     except CastError as exc:
         die(str(exc))
     clear_progress()
@@ -580,6 +593,7 @@ def run_library(args: argparse.Namespace) -> int:
         force=force, surround=args.surround, sub_lang=args.sub_lang,
         sub_scale=args.sub_scale, sub_encoding=args.sub_encoding,
         autoplay_next=args.autoplay, hwaccel=args.hwaccel,
+        keep_awake=config.get().keep_awake,
     ), cache=ConversionCache(args.cache_size),
        posters=Posters(enabled=args.posters))
     http = _bind(lambda port: serve_library(player, port=port), args.port)
@@ -605,6 +619,8 @@ def run_library(args: argparse.Namespace) -> int:
     try:
         if not args.no_browser and os.environ.get("DISPLAY", os.environ.get("WAYLAND_DISPLAY")):
             threading.Thread(target=lambda: webbrowser.open(base_url), daemon=True).start()
+        if isinstance(caster, ScreenCaster):
+            threading.Thread(target=_open_screen, args=(caster, base_url), daemon=True).start()
         library_loop(player)
     except KeyboardInterrupt:
         pass
@@ -612,7 +628,8 @@ def run_library(args: argparse.Namespace) -> int:
         print("\n" + dim("  Closing…"))
         try:
             player.close()
-            if player.played_anything:
+            if player.played_anything or (
+                    isinstance(caster, ScreenCaster) and caster.screen.alive):
                 caster.quit_app()
         except Exception:
             pass
@@ -621,6 +638,15 @@ def run_library(args: argparse.Namespace) -> int:
         caster.disconnect()
 
     return 0
+
+
+def _open_screen(caster: ScreenCaster, base_url: str) -> None:
+    """Muestra la biblioteca en el tele, si nadie lo está usando."""
+    try:
+        caster.open_screen(f"{base_url}/tv", take_over=False)
+    except Exception:
+        # Sin la interfaz igual se puede castear desde el teléfono.
+        log.exception("No se pudo abrir la interfaz en el tele")
 
 
 def library_loop(player: Player) -> None:

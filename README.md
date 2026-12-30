@@ -99,6 +99,9 @@ over the file, for one run.
 | `playback.sub_scale` | `1.0` | subtitle size |
 | `playback.surround` | `false` | keep multichannel audio |
 | `playback.autoplay_next` | `true` | library mode: next episode on its own |
+| `playback.keep_awake` | `true` | don't let the computer suspend while something plays |
+| `tv.screen` | `true` | library mode: open the library on the TV |
+| `interface.theme` | `full` | how everything looks: `full` (Full frame) or `shelf` (Shelf at night) |
 | `device.name` | none | Chromecast by name or IP; none = look around |
 | `network.port` | `8642` | port of the panel |
 | `performance.hwaccel` | `true` | re-encode on the GPU when there is one |
@@ -150,12 +153,13 @@ your router: give your computer a fixed one with a *DHCP reservation* and the
 address never changes.
 
 <p>
-  <img src="docs/img/panel-mobile.png" alt="Web panel on a phone, subtitle sync sheet open" width="280">
-  <img src="docs/img/panel-desktop.png" alt="Web panel in a browser window" width="560">
+  <img src="docs/img/remote-full.jpg" alt="The remote on a phone in Full frame: play, skip, subtitle timing, tracks and volume" width="280">
+  <img src="docs/img/remote-shelf.jpg" alt="The same remote in Shelf at night, with the film's disc as the progress ring" width="280">
 </p>
 
 Subtitle sync gets the most visual weight on purpose — it's the one thing VLC
-can't do. Nudge it in 0.1s or 0.5s steps, or tap the offset itself to reset it.
+can't do. The strip shows each line as it comes; nudge it in 0.1s or 0.5s steps,
+or tap the offset itself to reset it.
 
 ### Library mode
 
@@ -166,16 +170,23 @@ center you drive from your phone:
 ltc ~/Videos
 ```
 
-The panel turns into a library: movies, series grouped by season, and a
-*Continue watching* row. Pick something, choose the subtitles (and the audio
+The panel turns into a library: movies, series grouped by season, and what you
+were watching on top. Pick something, choose the subtitles (and the audio
 track, if there's more than one), and it starts on the TV; the regular remote
 is one tap away. It remembers where you left each video, and when an episode
 ends the next one starts on its own (`--no-autoplay` turns that off).
 
 <p>
-  <img src="docs/img/library-mobile.jpg" alt="A movie's detail sheet on a phone: poster, IMDb and Letterboxd links, subtitle choice" width="280">
-  <img src="docs/img/library-desktop.jpg" alt="The library in a browser: series and movies with their posters" width="560">
+  <img src="docs/img/library-full.jpg" alt="Full frame in a browser: the film you are watching fills the screen, the library below" width="420">
+  <img src="docs/img/library-shelf.jpg" alt="Shelf at night in a browser: the same library as cases on a wooden shelf" width="420">
 </p>
+
+It comes in two themes, and the choice applies to the TV, the phone and the
+computer at once. *Full frame* fills the screen with what you are watching.
+*Shelf at night* is a bookcase where films from before 1950 are reels, those up to
+2002 are VHS tapes and later ones are DVDs. Change it from the TV button at the top
+(or from **Theme** on the TV itself). That button also refreshes the library, opens
+it on the TV and quits ltc.
 
 Everything comes from your own files; the only thing looked up online is
 the artwork:
@@ -189,21 +200,31 @@ the artwork:
   in `~/.cache/ltc/posters`. With no poster anywhere, a frame of the video.
   Episodes and *Continue watching* use frames grabbed from the video, cached
   in `~/.cache/ltc/thumbs`. `--no-posters` keeps everything offline.
-- **Links.** A movie's detail sheet links to its IMDb and Letterboxd pages;
+- **Links.** A movie's page links to its IMDb and Letterboxd pages;
   an episode's, to its series on IMDb.
 - **Progress** lives in `~/.local/share/ltc/progress.json`, keyed by path.
 
-Files the Chromecast can't play as they are get converted first: **Play**
-sends you back to the library, where a striped bar under the poster fills up
-with the conversion (and says how long is left), and the movie starts on the
-TV by itself when it's ready, with real seeking from the first second. If you
-can't wait, *Play right now instead* streams it through the ffmpeg pipe while
-it converts (no seeking until it's done). The red bar under each poster is how
-much of it you've watched.
+Files the Chromecast can't play as they are get converted first: the film's page
+shows how far it is and how long is left, and the movie starts on the TV by itself
+when it's ready, with real seeking from the first second. If you can't wait, *Play
+right now instead* streams it through the ffmpeg pipe while it converts (skipping
+is slow until it's done). The bar under each film is how much of it you've watched.
+
+#### On the TV
+
+If nothing else is using the TV, library mode also opens the library there, and
+you drive it with the TV's own remote: arrows, OK and Back. While something
+plays, left and right skip 10 seconds, OK pauses, and up or down opens the
+scenes, the subtitle timing and the track choices. The phone panel keeps working
+at the same time.
+
+The TV needs a remote and a Chromecast that can open web pages (Google TV and
+Android TV do). Anything that plays while the page is closed goes to the standard
+Chromecast player, as before. `--no-tv` turns it off.
 
 #### Your own subtitle files
 
-Drop a `.srt` / `.ass` / `.vtt` onto the detail sheet (or tap the dashed box
+Drop a `.srt` / `.ass` / `.vtt` onto the film's page (or tap the dashed box
 to choose one, which is how it works on a phone). It's saved next to the video
 and selected right away. A name like `Movie.es.srt` keeps its language;
 otherwise the track is labelled with the file name. Files that can't be read
@@ -211,7 +232,7 @@ as subtitles are refused instead of saved.
 
 #### Subtitles from OpenSubtitles
 
-The detail sheet has *Find subtitles on OpenSubtitles*. It searches by the
+The film's page has *Find on OpenSubtitles*. It searches by the
 file's hash first (a match was uploaded for that exact release, so it's in
 sync), then by title, and saves what you pick next to the video as
 `<video>.spa.srt`, after which it's just another local file. This is the
@@ -398,6 +419,7 @@ from `ltc config`.
       --surround          don't downmix multichannel audio to stereo
       --no-hwaccel        re-encode on the CPU even if a GPU could do it
       --no-autoplay       library mode: don't start the next episode on its own
+      --no-tv             library mode: don't open the library on the TV
       --no-posters        library mode: don't fetch posters from IMDb
       --no-browser        don't open the web panel
       --list-devices      list the Chromecasts on the network
@@ -416,6 +438,11 @@ discovery entirely:
 ```bash
 ltc movie.mkv -d 192.168.1.50
 ```
+
+**The computer still suspends in the middle of a film.** `ltc` asks the system not
+to while something is playing, and for five minutes after a pause. It needs
+`systemd-inhibit`; `systemd-inhibit --list` should show an `LTC` line during
+playback. Closing the lid still suspends.
 
 **Video plays but no subtitles.** Almost always CORS: the receiver fetches the
 `.vtt` over XHR and silently discards it if the `Access-Control-Allow-Origin`
@@ -494,11 +521,12 @@ ltc/
 ├── compat.py       what each device supports and how to get there
 ├── subtitles.py    detection, encoding, conversion, and sync
 ├── transcode.py    building the ffmpeg pipeline
-├── webui.py        web control panel
+├── screen.py       the library on the TV: opens the page and talks to it
+├── web/            the pages for the TV, the phone and the computer, in both themes
 ├── library.py      library mode: folder scanning, names, artwork, progress
 ├── player.py       library mode: one session after another, next episode
 ├── libraryserver.py  library mode: HTTP routes on top of server.py
-├── libraryui.py    library mode: the library page
+├── awake.py        keeps the computer from suspending while something plays
 ├── cache.py        saved conversions, and converting whole files in the background
 ├── opensubtitles.py  searching and downloading subtitles from opensubtitles.com
 └── posters.py      posters and IMDb / Letterboxd links for movies and series

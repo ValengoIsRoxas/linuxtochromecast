@@ -19,15 +19,21 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import config
 from .logutil import get_logger
 from .session import Session
 from .subtitles import SubtitleError
 from .transcode import Transcoder
-from .webui import PAGE
 
 CHUNK = 256 * 1024
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 log = get_logger("server")
+
+
+WEB_DIR = Path(__file__).parent / "web"
+WEB_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+             ".css": "text/css; charset=utf-8", ".woff2": "font/woff2", ".jpg": "image/jpeg",
+             ".svg": "image/svg+xml"}
 
 
 class CastHTTPServer(ThreadingHTTPServer):
@@ -137,8 +143,9 @@ class CastRequestHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path == "/":
-            self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8",
-                       {"Cache-Control": "no-store"})
+            self._page("app.html")
+        elif path.startswith("/web/"):
+            self._web_file(path[5:])
         elif path == "/media":
             self._serve_media()
         elif path.startswith("/sub/"):
@@ -150,6 +157,27 @@ class CastRequestHandler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         else:
             self._error(404, "No encontrado")
+
+    # --- la interfaz ---
+
+    def _page(self, name: str) -> None:
+        """Una página, con el tema ya puesto: así no aparece primero con el otro."""
+        html = (WEB_DIR / name).read_text(encoding="utf-8")
+        self._send(200, html.replace("{{theme}}", config.get().theme).encode("utf-8"),
+                   WEB_TYPES[".html"], {"Cache-Control": "no-store"})
+
+    def _web_file(self, name: str) -> None:
+        # Sólo lo que hay en la carpeta: el nombre viene de afuera.
+        path = (WEB_DIR / name).resolve()
+        ctype = WEB_TYPES.get(path.suffix)
+        if ctype is None or path.suffix == ".html" or not path.is_relative_to(WEB_DIR) \
+                or not path.is_file():
+            return self._error(404, "Not found")
+        # Las tipografías y texturas no cambian; el resto se pide siempre, para
+        # que una versión nueva de ltc se vea sin vaciar nada en el tele.
+        fixed = path.suffix in (".woff2", ".jpg", ".svg")
+        self._send(200, path.read_bytes(), ctype,
+                   {"Cache-Control": "max-age=604800" if fixed else "no-store"})
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -227,7 +255,9 @@ class CastRequestHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             delay = self.session.sub_delay
 
-        shift = self.session.stream_offset + delay
+        # El control remoto muestra las líneas sobre el tiempo de la película,
+        # sin el corrimiento que necesita el receptor.
+        shift = 0.0 if "plain" in query else self.session.stream_offset + delay
         try:
             body = track.vtt(self.session.media.path, shift).encode("utf-8")
         except SubtitleError as exc:

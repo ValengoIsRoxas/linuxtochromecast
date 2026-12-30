@@ -24,6 +24,8 @@ from .logutil import get_logger
 
 log = get_logger("config")
 
+THEMES = ("full", "shelf")
+
 
 def xdg(var: str, fallback: str) -> Path:
     """`$VAR` si está definida, y si no `fallback`; siempre con el ~ expandido."""
@@ -86,6 +88,17 @@ class Config:
         "Keep multichannel audio instead of downmixing it to stereo.")
     autoplay_next: bool = _opt(
         True, "playback.autoplay_next", "Library mode: start the next episode on its own.")
+    keep_awake: bool = _opt(
+        True, "playback.keep_awake",
+        "Don't let this computer suspend while something is playing.")
+
+    # --- interfaz ---
+    theme: str = _opt(
+        "full", "interface.theme",
+        "Look of the library, on every screen: full (Full frame) or shelf (Shelf at night).")
+    tv_screen: bool = _opt(
+        True, "tv.screen",
+        "Library mode: show the library on the TV too, driven with its remote.")
 
     # --- dispositivo y red ---
     device: str = _opt(
@@ -184,6 +197,8 @@ def parse_value(f, raw: Any) -> Any:
         return value
     if not isinstance(raw, str):
         raise ConfigError(f"{key} must be text (got {raw!r})")
+    if key == "interface.theme" and raw.strip() not in THEMES:
+        raise ConfigError(f"interface.theme must be one of: {', '.join(THEMES)} (got {raw!r})")
     return raw.strip()
 
 

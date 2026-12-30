@@ -10,6 +10,7 @@ desincronizan.
 
 from __future__ import annotations
 
+import secrets
 import threading
 import time
 from dataclasses import dataclass, field
@@ -41,6 +42,10 @@ class Session:
     sub_scale: float = 1.0
     stream_offset: float = 0.0
     generation: int = 0
+    # `generation` arranca de nuevo con cada video. Sin algo que los distinga, dos
+    # videos seguidos comparten la URL y el navegador del tele reusa los bytes del
+    # anterior aunque se le diga que no guarde nada.
+    token: str = field(default_factory=lambda: secrets.token_hex(4))
 
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _last_error: str = ""
@@ -111,14 +116,14 @@ class Session:
     # --- URLs ---
 
     def media_url(self) -> str:
-        return f"{self.base_url}/media?g={self.generation}"
+        return f"{self.base_url}/media?g={self.generation}&s={self.token}"
 
     def sub_url(self, track: SubTrack) -> str:
         # La generación y el delay van en la URL a propósito: cambiarlos produce
         # una URL nueva y obliga al receptor a volver a bajar el .vtt en vez de
         # servir el que tenía cacheado.
         return (f"{self.base_url}/sub/{track.id}.vtt"
-                f"?g={self.generation}&d={self.sub_delay:.3f}")
+                f"?g={self.generation}&s={self.token}&d={self.sub_delay:.3f}")
 
     def track_payload(self) -> list[dict]:
         """Las pistas de texto tal como las espera el receptor."""
@@ -232,7 +237,7 @@ class Session:
             if self.active_sub == track.id:
                 self.active_sub = None
 
-    def _load(self, position: float) -> None:
+    def _load(self, position: float, paused: bool = False) -> None:
         self._load_target = position
         live = not self.seekable
 
@@ -263,6 +268,8 @@ class Session:
             live=live,
             current_time=start_at,
             text_style=default_text_style(self.sub_scale),
+            offset=self.stream_offset,
+            paused=paused,
         )
         self._started_at = time.monotonic()
 
@@ -284,6 +291,9 @@ class Session:
         else:
             self.caster.play()
 
+    def _paused(self) -> bool:
+        return self.caster.player_state == "PAUSED"
+
     def play(self) -> None:
         self.caster.play()
 
@@ -301,7 +311,7 @@ class Session:
                 self.caster.seek(position)
             else:
                 # Sin Range no hay seek: reiniciamos ffmpeg desde el offset nuevo.
-                self._load(position)
+                self._load(position, paused=self._paused())
 
     def skip(self, delta: float) -> None:
         self.seek(self.position() + delta)
@@ -340,8 +350,13 @@ class Session:
         """
         with self._lock:
             self.sub_delay = round(max(-60.0, min(60.0, seconds)), 3)
+            # La interfaz del tele los corre en el momento, sin cortar el video.
+            shift = getattr(self.caster, "shift_subtitles", None)
+            if shift is not None and shift(self.sub_delay):
+                return
             here = self.position()
-            self._load(here)
+            # Se ajusta en pausa, mirando la línea: recargar no tiene que arrancarlo.
+            self._load(here, paused=self._paused())
 
     def nudge_delay(self, delta: float) -> None:
         self.set_delay(self.sub_delay + delta)

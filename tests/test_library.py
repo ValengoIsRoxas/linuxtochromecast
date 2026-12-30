@@ -9,6 +9,8 @@ un capítulo).
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import sys
 import tempfile
@@ -21,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ltc.awake import KeepAwake  # noqa: E402
 from ltc.cache import ConversionCache, plan_key  # noqa: E402
 from ltc.caster import Device  # noqa: E402
 from ltc.compat import DeviceCaps, plan_for  # noqa: E402
@@ -33,6 +36,7 @@ from ltc.player import PlayOptions, Player  # noqa: E402
 from ltc import posters as imdb  # noqa: E402
 from ltc import opensubtitles as osub  # noqa: E402
 from ltc.probe import probe  # noqa: E402
+from ltc.screen import Screen, ScreenCaster  # noqa: E402
 
 MEDIA = Path(sys.argv[1] if len(sys.argv) > 1 else "media")
 
@@ -365,10 +369,11 @@ def test_server(root: Path, data: Path):
 
     try:
         status, headers, body = get(base + "/")
-        check("sirve la biblioteca en /", status == 200 and b"<title>Library</title>" in body)
-        status, _, body = get(base + "/player")
-        check("el panel de siempre con la vuelta a la biblioteca",
-              status == 200 and b"lib-nav" in body and b"seekBar" in body)
+        check("sirve la biblioteca en /", status == 200 and b"/web/app.js" in body
+              and b"{{theme}}" not in body)
+        status, headers, body = get(base + "/player")
+        check("la dirección vieja del control lleva a la página nueva",
+              status == 200 and b"/web/app.js" in body)
 
         status, _, body = get(base + "/api/library")
         data_ = json.loads(body)
@@ -762,6 +767,149 @@ def test_opensubtitles(root: Path, data: Path):
         check("sin API key avisa qué falta", "opensubtitles.api_key" in str(exc), str(exc))
 
 
+def test_awake():
+    print("\nQue la computadora no se duerma")
+    # Un `cat` cualquiera en lugar del pedido real: lo que importa es cuándo.
+    awake = KeepAwake(grace=0.3)
+    awake._command = ["cat"]
+    awake.update(False)
+    check("sin nada reproduciéndose no se pide", not awake.held)
+    awake.update(True)
+    check("al reproducir sí", awake.held)
+    proc = awake._proc
+    awake.update(False)
+    check("una pausa corta no lo suelta", awake.held)
+    time.sleep(0.4)
+    awake.update(False)
+    check("una larga sí", not awake.held and proc.returncode == 0, str(proc.returncode))
+    awake.update(True)
+    awake.close()
+    awake.update(True)
+    check("después de cerrar no se vuelve a pedir", not awake.held)
+    check("se puede apagar", KeepAwake(enabled=False)._command is None)
+
+
+class FakeTV(ScreenCaster):
+    """Un tele con la interfaz abierta: la página la hace el test, el resto es real."""
+
+    def __init__(self):
+        self.device = Device("TV Falsa", "Google TV", "127.0.0.1", 8009, "uuid", "cast")
+        self.screen = Screen()
+        self._on_page = False
+        self.failure = ""
+        self.connected, self.volume, self.muted = True, 0.5, False
+
+    connected = volume = muted = None  # en Caster son propiedades de sólo lectura
+
+
+def test_screen(root: Path, data: Path):
+    print("\nInterfaz del televisor")
+    # Elegir un tema guarda la configuración: que no sea la de quien prueba.
+    config_file = data / "config.toml"
+    before = os.environ.get("LTC_CONFIG")
+    os.environ["LTC_CONFIG"] = str(config_file)
+    try:
+        _test_screen(root, data, config_file)
+    finally:
+        os.environ.pop("LTC_CONFIG") if before is None else os.environ.update(LTC_CONFIG=before)
+
+
+def _test_screen(root: Path, data: Path, config_file: Path):
+    store = ProgressStore(data / "screen.json")
+    lib = Library.scan(root)
+    caster = FakeTV()
+    player = Player(caster, lib, store, PlayOptions())
+    http = serve_library(player)
+    base = f"http://127.0.0.1:{http.server_address[1]}"
+    player.attach(http, base)
+    jget = lambda path: json.loads(get(base + path)[2])
+    state = lambda page="p1", **kw: post(base + "/api/tv/state", {"page": page, **kw})
+    try:
+        for where in ("/", "/tv"):
+            page = get(base + where)[2].decode()
+            files = re.findall(r'(?:src|href)="(/web/[^"]+)"', page)
+            for name in list(files):
+                files += re.findall(r"/web/(?:img|fonts)/[\w.-]+", get(base + name)[2].decode())
+            check(f"{where} y todo lo que pide existen", len(set(files)) > 20 and
+                  all(get(base + f)[0] == 200 for f in set(files)), str(len(set(files))))
+        for bad in ("/web/../config.py", "/web/%2e%2e/config.py", "/web/nada.js", "/web/tv.html"):
+            check(f"{bad} no se sirve", get(base + bad)[0] == 404)
+
+        movie = next(m for m in lib.movies if m.path.suffix == ".mp4")
+        image = get(f"{base}/frame/{movie.id}?w=480&t=1")[2]
+        check("un cuadro del video en jpg", image[:2] == b"\xff\xd8", str(image[:4]))
+
+        check("sin página abierta no está viva", not caster.screen.alive)
+        seq = jget("/api/tv/events?page=p1&since=-1")["seq"]
+        check("con la página abierta sí", caster.screen.alive)
+
+        got = {}
+        listening = threading.Thread(target=lambda: got.update(
+            jget(f"/api/tv/events?page=p1&since={seq}")))
+        listening.start()
+        post(base + "/api/play", {"id": movie.id, "start": 0})
+        listening.join(10)
+        load = (got.get("events") or [{}])[0]
+        check("el video le llega a la página", load.get("cmd") == "load"
+              and "/media" in load.get("url", ""), str(got))
+        check("mientras carga figura cargando", caster.player_state == "BUFFERING")
+        url, seq = load["url"], got["seq"]
+
+        state(url=url, state="PLAYING", position=3.0)
+        check("la página informa la posición", 3.0 <= caster.position() < 5.1
+              and caster.player_state == "PLAYING", str(caster.position()))
+        state(url="http://otro/video", state="IDLE", reason="ERROR")
+        check("un informe de otro video se descarta", caster.player_state == "PLAYING")
+        state(page="otra", url=url, state="PAUSED", position=1)
+        check("y el de otra página también", caster.player_state == "PLAYING")
+        check("un estado inventado se rechaza", state(url=url, state="CUALQUIERA")[0] == 400)
+
+        post(base + "/api/cmd", {"cmd": "seek", "value": 5})
+        post(base + "/api/cmd", {"cmd": "delay", "value": 0.5})
+        events = jget(f"/api/tv/events?page=p1&since={seq}")["events"]
+        check("adelantar y correr los subtítulos no recargan el video",
+              [e["cmd"] for e in events] == ["seek", "delay"]
+              and events[0]["position"] == 5 and events[1]["value"] == 0.5, str(events))
+
+        post(base + "/api/play", {"id": movie.id, "start": 0})
+        check("volver a poner un video usa otra dirección", wait_for(
+            lambda: caster.status.content_id not in (None, url)), str(caster.status.content_id))
+        post(base + "/api/theme", {"theme": "shelf"})
+        events = jget(f"/api/tv/events?page=p1&since={seq}")["events"]
+        check("el tema elegido en el teléfono llega al tele",
+              events[-1]["cmd"] == "theme" and events[-1]["name"] == "shelf", str(events[-1]))
+        check("y las páginas salen ya con ese tema",
+              b'class="shelf"' in get(base + "/")[2])
+        jget("/api/tv/events?page=p2&since=-1")
+        check("si se abre otra página, lo anterior terminó",
+              caster.player_state == "IDLE" and caster.status.idle_reason == "CANCELLED")
+        check("y a la vieja se le avisa",
+              jget(f"/api/tv/events?page=p1&since={seq}").get("replaced") is True)
+        state(page="p1", closed=True)
+        check("la vieja no puede cerrar a la nueva", caster.screen.alive)
+        state(page="p2", closed=True)
+        check("al cerrarse deja de estar viva", not caster.screen.alive)
+
+        post(base + "/api/theme", {"theme": "shelf"})
+        check("el tema elegido queda guardado", jget("/api/theme")["theme"] == "shelf"
+              and "shelf" in config_file.read_text())
+        check("un tema que no existe se rechaza",
+              post(base + "/api/theme", {"theme": "../x"})[0] == 400)
+    finally:
+        player.close()
+        http.shutdown_all()
+        http.shutdown()
+
+    player = Player(FakeCaster(), lib, store, PlayOptions())
+    http = serve_library(player)
+    try:
+        check("sin interfaz, los eventos dan error", get(
+            f"http://127.0.0.1:{http.server_address[1]}/api/tv/events?page=a&since=-1")[0] == 400)
+    finally:
+        player.close()
+        http.shutdown()
+
+
 if __name__ == "__main__":
     print(f"\033[1mProbando la biblioteca con {MEDIA}\033[0m")
     with tempfile.TemporaryDirectory() as tmp:
@@ -771,12 +919,14 @@ if __name__ == "__main__":
         data.mkdir()
         build_tree(root)
         test_names()
+        test_awake()
         test_scan(root, data)
         test_thumbnails(root, data)
         test_posters(data)
         test_cache(root, data)
         test_opensubtitles(root, data)
         test_server(root, data)
+        test_screen(root, data)
         test_failure(root, data)
 
     print(f"\n  \033[32m{len(PASS)} pasaron\033[0m", end="")

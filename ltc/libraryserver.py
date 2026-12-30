@@ -4,12 +4,14 @@ Es el mismo servidor de siempre —video, subtítulos, Range, CORS— con dos
 diferencias: la sesión puede no existir (nadie eligió nada todavía) o cambiar
 en cualquier momento, y suma las rutas de la biblioteca.
 
-    /                  la biblioteca (libraryui.PAGE)
-    /player            el control remoto de siempre, con una vuelta a la biblioteca
+    /                  la biblioteca y el control remoto (web/app.html)
     /api/library       películas, series y "seguir viendo"
     /api/item/<id>     detalle de un video: pistas de audio y subtítulos
     /thumb/<id>        póster local o cuadro del video
     /poster/<id>       póster local o de IMDb, de una película o serie
+    /tv                la interfaz del televisor (web/tv.html)
+    /frame/<id>        cuadro grande del video, por defecto donde quedó
+    /api/tv/…          el enlace con esa interfaz (ver screen.py)
     /api/item/<id>/subtitles   GET busca en OpenSubtitles, POST baja uno
     /api/item/<id>/subtitle-file   POST sube un subtítulo (arrastrar y soltar)
 """
@@ -23,7 +25,7 @@ import urllib.parse
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from . import libraryui, webui
+from . import config
 from .compat import DeviceCaps, plan_for
 from .library import (
     Episode, Item, Library, Movie, Show, item_json, library_json, local_artwork,
@@ -41,10 +43,7 @@ from .subtitles import (
 
 log = get_logger("library")
 
-# El panel de siempre, con un enlace de vuelta a la biblioteca. Se inyecta en
-# vez de editar webui.PAGE porque en el modo de un solo archivo no hay a dónde
-# volver.
-_PLAYER_PAGE = webui.PAGE.replace("</body>", libraryui.PLAYER_ADDON + "</body>", 1)
+FRAME_WIDTHS = (480, 960, 1920)
 
 RESCAN_AFTER = 30.0
 MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
@@ -84,10 +83,16 @@ class LibraryRequestHandler(CastRequestHandler):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        if path == "/":
-            self._page(libraryui.PAGE)
+        if path == "/" or path.startswith("/web/"):
+            super().do_GET()
+        elif path == "/tv":
+            self._page("tv.html")
         elif path == "/player":
-            self._page(_PLAYER_PAGE)
+            # Donde estaba el control remoto: hay quien la tiene guardada.
+            self.send_response(302)
+            self.send_header("Location", "/#/remote")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif path == "/api/status":
             self._json(self.player.snapshot())
         elif path == "/api/library":
@@ -102,6 +107,12 @@ class LibraryRequestHandler(CastRequestHandler):
             self._thumbnail(path.rsplit("/", 1)[-1])
         elif path.startswith("/poster/"):
             self._poster(path.rsplit("/", 1)[-1])
+        elif path.startswith("/frame/"):
+            self._frame(path.rsplit("/", 1)[-1], query)
+        elif path == "/api/tv/events":
+            self._tv_events(query)
+        elif path == "/api/theme":
+            self._json({"theme": config.get().theme})
         elif path == "/media" or path.startswith("/sub/"):
             # El receptor puede pedir el video viejo justo después de cambiar de
             # sesión; sin sesión no hay nada que darle.
@@ -112,10 +123,6 @@ class LibraryRequestHandler(CastRequestHandler):
             self._json({"ok": True})
         else:
             self._error(404, "Not found")
-
-    def _page(self, html: str) -> None:
-        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8",
-                   {"Cache-Control": "no-store"})
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -138,6 +145,15 @@ class LibraryRequestHandler(CastRequestHandler):
                 return self._subtitle_download(parsed.path.split("/")[3], payload)
             elif parsed.path == "/api/cmd":
                 self._library_command(payload)
+            elif parsed.path == "/api/tv/state":
+                self._screen().report(str(payload.get("page", "")), payload)
+                return self._json({"ok": True})
+            elif parsed.path == "/api/theme":
+                return self._set_theme(str(payload.get("theme", "")))
+            elif parsed.path == "/api/tv/open":
+                self._screen()
+                self.player.caster.open_screen(f"{self.player.base_url}/tv")
+                return self._json({"ok": True})
             elif parsed.path == "/api/quit":
                 self.player.quit_requested.set()
             else:
@@ -171,6 +187,56 @@ class LibraryRequestHandler(CastRequestHandler):
         if self.server.session is None:
             raise ValueError("Nothing is playing.")
         self._run_command(payload)
+
+    # --- la interfaz del televisor ---
+
+    def _screen(self):
+        screen = getattr(self.player.caster, "screen", None)
+        if screen is None:
+            raise ValueError("The TV interface is turned off.")
+        return screen
+
+    def _tv_events(self, query: dict) -> None:
+        screen = getattr(self.player.caster, "screen", None)
+        if screen is None:
+            return self._error(400, "The TV interface is turned off.")
+        try:
+            since = int(query.get("since", ["-1"])[0])
+        except ValueError:
+            return self._error(400, "Invalid position")
+        self._json(screen.wait(query.get("page", [""])[0], since))
+
+    def _set_theme(self, theme: str) -> None:
+        cfg = config.get()
+        config.set_value(cfg, "interface.theme", theme)
+        try:
+            config.save(cfg)
+        except OSError as exc:
+            # Vale para esta vez aunque no se pueda guardar.
+            log.warning("No se pudo guardar el tema: %s", exc)
+        # Las otras pantallas la toman al recargar; el tele no se recarga nunca.
+        if (screen := getattr(self.player.caster, "screen", None)) is not None:
+            screen.push("theme", name=cfg.theme)
+        self._json({"theme": cfg.theme})
+
+    def _frame(self, item_id: str, query: dict) -> None:
+        library = self.player.library
+        target = library.item(item_id) or library.show(item_id)
+        if target is None:
+            return self._error(404, "No such video")
+        item = target.episodes[0] if isinstance(target, Show) else target
+        try:
+            width = int(query.get("w", ["1920"])[0])
+            at = float(query["t"][0]) if "t" in query else \
+                (self.player.store.resume_point(item.path) or None)
+        except ValueError:
+            return self._error(400, "Invalid frame")
+        if width not in FRAME_WIDTHS or (at is not None and not 0 <= at < 1e6):
+            return self._error(400, "Invalid frame")
+        image = self.player.thumbnailer.frame(item.path, at, width)
+        if image is None:
+            return self._error(404, "No frame")
+        self._serve_image(image)
 
     # --- detalle y miniaturas ---
 

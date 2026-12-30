@@ -21,4 +21,4 @@ ltc = "ltc.cli:main"
 packages = ["ltc"]
 
 [tool.setuptools.package-data]
-ltc = ["integration/*"]
+ltc = ["integration/*", "web/*", "web/fonts/*", "web/img/*"]

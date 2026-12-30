@@ -425,11 +425,51 @@ class Thumbnailer:
                 return None
             return out
 
-    def _extract(self, video: Path, out: Path) -> bool:
+    def frame(self, video: Path, at: float | None = None, width: int = 1920) -> Path | None:
+        """Un cuadro grande, para la pantalla del televisor.
+
+        `at` es dónde quedó el video; se redondea a 10 s para no guardar una
+        imagen por cada segundo visto. Al avanzar, la anterior se borra.
+        """
+        base = self._cache_path(video)
+        if base is None:
+            return None
+        mark = "x" if at is None else str(int(at // 10 * 10))
+        out = base.with_name(f"{base.stem}-{width}-{mark}.jpg")
+        if out.is_file():
+            return out
+        if out.name in self._failed:
+            return None
+        with self._locks_guard:
+            lock = self._locks.setdefault(out.name, threading.Lock())
+        with lock:
+            if out.is_file():
+                return out
+            with self._slots:
+                ok = self._extract(video, out, width=width,
+                                   at=None if at is None else float(mark))
+            if not ok:
+                self._failed.add(out.name)
+                return None
+        if at is not None and width >= 1280:
+            for old in out.parent.glob(f"{base.stem}-{width}-[0-9]*.jpg"):
+                if old != out:
+                    old.unlink(missing_ok=True)
+        return out
+
+    def _extract(self, video: Path, out: Path, width: int | None = None,
+                 at: float | None = None) -> bool:
         out.parent.mkdir(parents=True, exist_ok=True)
-        duration = _quick_duration(video)
         # Un poco entrado el video: el cuadro 0 suele ser negro o un logo.
-        offsets = [min(duration * 0.15, 600.0), 0.0] if duration else [30.0, 0.0]
+        if at is not None:
+            offsets = [at, 0.0]
+        else:
+            duration = _quick_duration(video)
+            offsets = [min(duration * 0.15, 600.0), 0.0] if duration else [30.0, 0.0]
+        # En grande se nota si tocó un cuadro negro o movido: `thumbnail` elige
+        # el más representativo de los que siguen. Y no se agranda un video chico.
+        scale = f"scale={self.width}:-2" if width is None else \
+            f"thumbnail=24,scale='min({width},iw)':-2"
         fd, tmp_name = tempfile.mkstemp(suffix=".jpg", dir=out.parent)
         os.close(fd)
         tmp = Path(tmp_name)
@@ -437,7 +477,7 @@ class Thumbnailer:
             for at in offsets:
                 cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                        "-ss", f"{at:.2f}", "-i", str(video), "-frames:v", "1",
-                       "-vf", f"scale={self.width}:-2", "-q:v", "4", str(tmp)]
+                       "-vf", scale, "-q:v", "4", str(tmp)]
                 try:
                     subprocess.run(cmd, stdin=subprocess.DEVNULL,
                                    capture_output=True, timeout=30)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 
+from .awake import KeepAwake
 from .cache import BackgroundConverter, ConversionCache, cacheable
 from .caster import Caster
 from .library import Episode, Item, Library, ProgressStore, Thumbnailer, item_json
@@ -42,6 +43,7 @@ class PlayOptions:
     sub_scale: float = 1.0
     sub_encoding: str | None = None
     autoplay_next: bool = True
+    keep_awake: bool = False  # lo enciende la configuración; en los tests molesta
     hwaccel: bool = True
 
 
@@ -77,6 +79,7 @@ class Player:
         self._load_lock = threading.Lock()
         self._saw_playback = False
         self._closing = threading.Event()
+        self._awake = KeepAwake(self.options.keep_awake)
         self._watcher = threading.Thread(target=self._watch, daemon=True)
 
     def attach(self, http, base_url: str) -> None:
@@ -229,6 +232,7 @@ class Player:
 
     def close(self) -> None:
         self._closing.set()
+        self._awake.close()
         self.converter.close()
         self.stop()
         self.store.flush()
@@ -259,6 +263,15 @@ class Player:
                 self._tick()
             except Exception as exc:  # el hilo no puede morir por un estado raro
                 log.warning("Seguimiento de la reproducción: %s", exc)
+            self._awake.update(self._busy())
+
+    def _busy(self) -> bool:
+        """Si suspender la computadora cortaría algo que alguien está mirando."""
+        if self.loading is not None or self.pending is not None:
+            return True
+        session = self.session
+        return session is not None and self._status_is_ours(session) \
+            and self.caster.player_state in ("PLAYING", "BUFFERING")
 
     def _check_pending(self) -> None:
         """Arranca el "Play" que esperaba, cuando su conversión termina."""
@@ -369,6 +382,8 @@ class Player:
                     "conversion": self.converter.progress(self.pending.key),
                 },
                 "library_error": self.error,
+                # Si la biblioteca está abierta en el tele; None si no se puede.
+                "tv": screen.alive if (screen := getattr(self.caster, "screen", None)) else None,
             }
             if session is not None and item is not None:
                 data.update(session.snapshot())

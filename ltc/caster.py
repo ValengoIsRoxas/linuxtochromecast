@@ -304,6 +304,8 @@ class Caster:
         live: bool = False,
         current_time: float | None = None,
         text_style: dict | None = None,
+        offset: float = 0.0,  # sólo le sirve a la interfaz del tele
+        paused: bool = False,
     ) -> None:
         """Manda un LOAD con todas las pistas de subtítulos anunciadas."""
         self.failure = ""
@@ -319,7 +321,8 @@ class Caster:
             media["tracks"] = tracks
             media["textTrackStyle"] = text_style or default_text_style()
 
-        msg: dict = {"type": "LOAD", "media": media, "autoplay": True, "customData": {}}
+        msg: dict = {"type": "LOAD", "media": media, "autoplay": not paused,
+                     "customData": {}}
         if current_time is not None:
             msg["currentTime"] = current_time
         if active_track_id is not None:
