@@ -537,3 +537,7 @@ Source comments are in Spanish.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The fonts in `ltc/web/fonts` (Alfa Slab One, Archivo, DM Serif Display, Michroma,
+Sofia Sans, Sofia Sans Extra Condensed and Yesteryear) are not covered by it: each
+is under the SIL Open Font License 1.1, whose text is next to the font files.
